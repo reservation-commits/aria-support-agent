@@ -12,6 +12,8 @@ export interface CasaIdentificada {
   restaurantId: string;
   nome: string;
   cidade: string | null;
+  /** v26 (ADR-020): as outras casas que o MESMO número atende (grupo), quando houver. */
+  outras?: CasaIdentificada[];
 }
 
 export interface PedidoPendente {
@@ -35,9 +37,13 @@ export function montarAvisoEstabelecimento(casa: CasaIdentificada, pendentes: Pe
         .map((p) => `${p.reservation_code} · ${ymd(p.booking_date)} ${String(p.reservation_time ?? "").slice(0, 5)} · ${p.people ?? "?"} pessoas → ${LINK_RESPOSTA}${p.reservation_code}`)
         .join("; ")
     : "nenhum pedido pendente neste momento";
+  // v26 (ADR-020): o mesmo número pode atender várias casas do grupo — o modelo precisa saber por quem o parceiro fala.
+  const grupo = casa.outras?.length
+    ? ` O mesmo número também atende ${casa.outras.map((o) => `${o.nome}${o.cidade ? ` (${o.cidade})` : ""}`).join(", ")}; se a casa não disser de qual fala, pergunte ou use o código do pedido.`
+    : "";
   return (
     `[Sistema: contato via WhatsApp de ESTABELECIMENTO — ${casa.nome}${casa.cidade ? ` (${casa.cidade})` : ""}, ` +
-    "número marcado para receber pedidos de mesa. Você fala com um PARCEIRO, não com um hóspede: não ofereça mesas, " +
+    `número marcado para receber pedidos de mesa.${grupo} Você fala com um PARCEIRO, não com um hóspede: não ofereça mesas, ` +
     "casas alternativas nem serviços de concierge. Você NÃO aceita, recusa nem reagenda a reserva por ele: a casa decide " +
     `na página de resposta. Pedidos pendentes desta casa: ${lista}. ` +
     "Se a casa responder ao pedido por texto (aceita, sem mesa, outro horário), agradeça e envie o link do pedido certo " +

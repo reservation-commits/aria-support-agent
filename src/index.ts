@@ -325,10 +325,11 @@ app.post("/webhook/consent", (req, res) => {
     source: typeof b.source === "string" ? b.source.slice(0, 40) : "webhook",
     motivo: typeof b.motivo === "string" ? b.motivo.slice(0, 200) : null,
   })
-    .then(async () => {
+    .then(async ({ ligacao }) => {
       // v20: quem acabou de ser marcado volta a ter os lembretes das mesas de hoje em diante.
       if (b.whatsapp_reservas === true && tipo === "cliente") await reabrirLembretesDoCliente({ phone: tel.e164 }).catch(() => 0);
-      res.json({ ok: true, phone_pais: tel.pais, tipo, whatsapp_reservas: b.whatsapp_reservas, idioma });
+      // v26 (ADR-020): `ligacao: true` = a marcação da casa foi para aria_venue_phones (um número, várias casas).
+      res.json({ ok: true, phone_pais: tel.pais, tipo, whatsapp_reservas: b.whatsapp_reservas, idioma, ligacao });
     })
     .catch((err) => {
       console.error("[consent] gravação falhou", err);

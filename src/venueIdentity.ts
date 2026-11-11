@@ -2,22 +2,26 @@
  * venueIdentity.ts — descobre se um número de WhatsApp é de um estabelecimento marcado (banco).
  */
 
-import { pool } from "./db.js";
+import { getCasasDoNumero, pool } from "./db.js";
+import { escolherCasaPrincipal } from "./casaTelefones.js";
 import { montarAvisoEstabelecimento, type CasaIdentificada, type PedidoPendente } from "./venueIdentityRegra.js";
 
+/**
+ * A casa de um número — e, desde a v26 (ADR-020), as OUTRAS casas que o mesmo número atende
+ * (`outras`), para o aviso de sistema dizer ao modelo que o parceiro fala por um grupo.
+ */
 export async function identificarEstabelecimento(phoneE164: string): Promise<CasaIdentificada | null> {
   try {
-    const { rows } = await pool.query<{ restaurant_id: string | null; nome: string | null; cidade: string | null }>(
-      `SELECT c.restaurant_id, d.name AS nome, d.city AS cidade
-         FROM public.aria_contact_consent c
-         LEFT JOIN public.db_restaurants d ON d.restaurant_id = c.restaurant_id
-        WHERE c.phone = $1 AND c.tipo = 'estabelecimento'
-        LIMIT 1`,
-      [phoneE164],
-    );
-    const r = rows[0];
-    if (!r || !r.restaurant_id) return null;
-    return { restaurantId: r.restaurant_id, nome: r.nome ?? "estabelecimento", cidade: r.cidade };
+    const escolha = escolherCasaPrincipal(await getCasasDoNumero(phoneE164));
+    if (!escolha) return null;
+    const paraCasa = (c: { restaurant_id: string | null; nome: string | null; cidade: string | null }): CasaIdentificada => ({
+      restaurantId: String(c.restaurant_id),
+      nome: c.nome ?? "estabelecimento",
+      cidade: c.cidade,
+    });
+    const casa = paraCasa(escolha.principal);
+    if (escolha.outras.length) casa.outras = escolha.outras.map(paraCasa);
+    return casa;
   } catch (err) {
     console.warn("[venue] identificação falhou:", err instanceof Error ? err.message : err);
     return null;
@@ -63,6 +67,8 @@ export async function identificarEstabelecimentoPorEmail(email: string): Promise
 export async function avisoSeEstabelecimento(phoneE164: string): Promise<string | null> {
   const casa = await identificarEstabelecimento(phoneE164);
   if (!casa) return null;
-  const pendentes = await pendentesDaCasa(casa.restaurantId);
+  // v26: o número fala por todas as suas casas — os pendentes de cada uma entram no aviso.
+  const pendentes: PedidoPendente[] = [];
+  for (const c of [casa, ...(casa.outras ?? [])]) pendentes.push(...(await pendentesDaCasa(c.restaurantId)));
   return montarAvisoEstabelecimento(casa, pendentes);
 }

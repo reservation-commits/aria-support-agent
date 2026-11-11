@@ -20,6 +20,7 @@
 import { config } from "./config.js";
 import {
   getReservationsForReminder,
+  getVenueConsentRows,
   liberarEnvio,
   logEscalation,
   codigoAgenda,
@@ -33,6 +34,7 @@ import {
   type ReminderRow,
 } from "./db.js";
 import { explicarSemDestinatario } from "./consentRegra.js";
+import { filtrarDestinatariosCasa } from "./casaTelefones.js";
 import { publish } from "./dashboard/events.js";
 import { formatarData, formatarHora, formatarPessoas, toYMD, type PayloadEvento } from "./eventFormat.js";
 import { montarListaAgenda } from "./pendenciaRegra.js";
@@ -69,6 +71,9 @@ type Destinatario = { phone: string; idioma: string | null; pais?: string | null
  * Números da casa marcados para receber (máx. 3), já em E.164 e sem opt-out.
  * Registro de Opt-out de Listagem (constituição): casa com pedido de remoção não recebe NADA;
  * registro ilegível = nenhum contato (fail-closed).
+ * v26 (ADR-020): as linhas vêm da ligação casa⇄telefone E da linha legada (`getVenueConsentRows`);
+ * a decisão por número é a regra única (`filtrarDestinatariosCasa` → `decidirEnvioWhatsApp`), de modo
+ * que o PARAR e a lista de bloqueio do telefone valem para todas as casas que ele atende.
  */
 export async function getVenueRecipients(restaurantId: string): Promise<Destinatario[]> {
   try {
@@ -78,26 +83,13 @@ export async function getVenueRecipients(restaurantId: string): Promise<Destinat
     console.warn("[evento-estabelecimento] registro de opt-out ilegível — nenhum contato:", err instanceof Error ? err.message : err);
     return [];
   }
-  const { rows } = await pool.query<Destinatario>(
-    `SELECT c.phone, c.idioma, upper(btrim(d.country_code)) AS pais
-       FROM public.aria_contact_consent c
-       LEFT JOIN public.db_restaurants d ON d.restaurant_id = c.restaurant_id
-      WHERE c.tipo = 'estabelecimento' AND c.restaurant_id = $1
-        AND c.whatsapp_reservas = true AND c.outbound_opted_out = false
-        AND COALESCE(c.whatsapp_indisponivel, false) = false
-      ORDER BY c.updated_at DESC LIMIT 3`,
-    [restaurantId],
-  );
-  return rows;
+  return filtrarDestinatariosCasa(await getVenueConsentRows(restaurantId));
 }
 
 async function motivoSemDestinatario(restaurantId: string): Promise<string> {
   try {
     const optout = await pool.query(`SELECT 1 FROM public.v_listing_consent_atual WHERE restaurant_id = $1 LIMIT 1`, [restaurantId]);
-    const { rows } = await pool.query<{ whatsapp_reservas: boolean; outbound_opted_out: boolean; whatsapp_indisponivel: boolean | null }>(
-      `SELECT whatsapp_reservas, outbound_opted_out, whatsapp_indisponivel FROM public.aria_contact_consent WHERE tipo = 'estabelecimento' AND restaurant_id = $1`,
-      [restaurantId],
-    );
+    const rows = await getVenueConsentRows(restaurantId);
     return explicarSemDestinatario(rows, (optout.rowCount ?? 0) > 0);
   } catch {
     return "registro de consentimento ilegível — nenhum contato";

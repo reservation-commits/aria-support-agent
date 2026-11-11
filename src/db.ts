@@ -1,5 +1,6 @@
 import pg from "pg";
 import { decidirEnvioWhatsApp, type DecisaoConsentimento, type LinhaConsentimento } from "./consentRegra.js";
+import { sqlCasaMarcada, sqlCasasDoNumero, sqlDestinatariosCasa, TABELA_LIGACAO, type CasaDoNumero, type LinhaDestinatarioCasa } from "./casaTelefones.js";
 import type Anthropic from "@anthropic-ai/sdk";
 import { config } from "./config.js";
 import { assertReadOnlySql } from "./sqlGuard.js";
@@ -967,7 +968,63 @@ export async function podeReceberWhatsAppReservas(phone: string): Promise<Decisa
   }
 }
 
-/** Marca (ou desmarca) um número para receber WhatsApp de reservas. Nunca mexe no opt-out do cliente. */
+// ─── v26 (ADR-020): um telefone em várias casas ──────────────────────────────
+//
+// A tabela de ligação `aria_venue_phones` nasce pela porta única do DBA, com a frase do fundador
+// (CREATE TABLE em public), e NÃO pelas migrations de boot da Aria. Até lá, a Aria se comporta
+// como na v25: esta verificação descobre a tabela (`to_regclass`) e escolhe a consulta certa.
+// Resultado positivo fica em cache para sempre (tabela não some sozinha); negativo é reconferido
+// a cada 5 min, para a DDL entrar em vigor sem redeploy. Erro de leitura = "não existe" (fail-closed
+// para o modelo novo, mas sem derrubar o modelo antigo).
+let ligacaoCasas: { existe: boolean; conferidoEm: number } | null = null;
+const RECONFERIR_LIGACAO_MS = 5 * 60_000;
+
+export async function temTabelaLigacaoCasas(): Promise<boolean> {
+  const agora = Date.now();
+  if (ligacaoCasas && (ligacaoCasas.existe || agora - ligacaoCasas.conferidoEm < RECONFERIR_LIGACAO_MS)) return ligacaoCasas.existe;
+  try {
+    const { rows } = await pool.query<{ existe: boolean }>(`SELECT to_regclass($1) IS NOT NULL AS existe`, [TABELA_LIGACAO]);
+    const existe = !!rows[0]?.existe;
+    if (existe && !ligacaoCasas?.existe) console.log(`[consent] tabela de ligação casa⇄telefone encontrada (${TABELA_LIGACAO}) — modelo ADR-020 ativo`);
+    ligacaoCasas = { existe, conferidoEm: agora };
+    return existe;
+  } catch (err) {
+    console.warn("[consent] não consegui conferir a tabela de ligação — seguindo pelo modelo antigo:", err instanceof Error ? err.message : err);
+    ligacaoCasas = { existe: false, conferidoEm: agora };
+    return false;
+  }
+}
+
+/** Só para testes e para a rotina de saúde: esquece o cache da verificação acima. */
+export function esquecerCacheLigacaoCasas(): void {
+  ligacaoCasas = null;
+}
+
+/**
+ * Linhas de consentimento de uma casa — todas, inclusive as bloqueadas (quem decide é
+ * `filtrarDestinatariosCasa`; quem explica o "sem destinatário" é `explicarSemDestinatario`).
+ */
+export async function getVenueConsentRows(restaurantId: string): Promise<LinhaDestinatarioCasa[]> {
+  const { rows } = await pool.query<LinhaDestinatarioCasa>(sqlDestinatariosCasa(await temTabelaLigacaoCasas()), [restaurantId]);
+  return rows;
+}
+
+/** Casas que um número de estabelecimento atende (linha legada + ligações), sem repetição por aqui. */
+export async function getCasasDoNumero(phoneE164: string): Promise<CasaDoNumero[]> {
+  const { rows } = await pool.query<CasaDoNumero>(sqlCasasDoNumero(await temTabelaLigacaoCasas()), [phoneE164]);
+  return rows;
+}
+
+/**
+ * Marca (ou desmarca) um número para receber WhatsApp de reservas. Nunca mexe no opt-out do cliente.
+ *
+ * v26: para ESTABELECIMENTO com `restaurantId`, quando a tabela de ligação existe, a marcação da
+ * casa vai para `aria_venue_phones` (par casa⇄telefone) e a linha do telefone em
+ * `aria_contact_consent` guarda só a identidade e as travas: o `restaurant_id` legado NÃO é
+ * sobrescrito quando já aponta para outra casa (até a v25 a segunda casa roubava o número da
+ * primeira em silêncio), e `whatsapp_reservas` legado só acompanha quando a linha é da mesma casa
+ * ou ainda não tem casa. Sem a tabela, comportamento da v25.
+ */
 export async function setWhatsAppReservas(p: {
   phone: string;
   ligado: boolean;
@@ -976,17 +1033,54 @@ export async function setWhatsAppReservas(p: {
   source: string;
   motivo?: string | null;
   idioma?: string | null;
-}): Promise<void> {
-  await pool.query(
-    `INSERT INTO public.aria_contact_consent (phone, whatsapp_reservas, tipo, restaurant_id, source, motivo, idioma, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
-     ON CONFLICT (phone) DO UPDATE
-       SET whatsapp_reservas = EXCLUDED.whatsapp_reservas, tipo = EXCLUDED.tipo,
-           restaurant_id = COALESCE(EXCLUDED.restaurant_id, aria_contact_consent.restaurant_id),
-           source = EXCLUDED.source, motivo = EXCLUDED.motivo,
-           idioma = COALESCE(EXCLUDED.idioma, aria_contact_consent.idioma), updated_at = NOW()`,
-    [p.phone, p.ligado, p.tipo, p.restaurantId ?? null, p.source, p.motivo ?? null, p.idioma ?? null],
-  );
+}): Promise<{ ligacao: boolean }> {
+  const porLigacao = p.tipo === "estabelecimento" && !!p.restaurantId && (await temTabelaLigacaoCasas());
+  if (!porLigacao) {
+    await pool.query(
+      `INSERT INTO public.aria_contact_consent (phone, whatsapp_reservas, tipo, restaurant_id, source, motivo, idioma, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+       ON CONFLICT (phone) DO UPDATE
+         SET whatsapp_reservas = EXCLUDED.whatsapp_reservas, tipo = EXCLUDED.tipo,
+             restaurant_id = COALESCE(EXCLUDED.restaurant_id, aria_contact_consent.restaurant_id),
+             source = EXCLUDED.source, motivo = EXCLUDED.motivo,
+             idioma = COALESCE(EXCLUDED.idioma, aria_contact_consent.idioma), updated_at = NOW()`,
+      [p.phone, p.ligado, p.tipo, p.restaurantId ?? null, p.source, p.motivo ?? null, p.idioma ?? null],
+    );
+    return { ligacao: false };
+  }
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    // 1. identidade do telefone: existe, é de estabelecimento; a casa legada só entra se a linha não tinha nenhuma.
+    await client.query(
+      `INSERT INTO public.aria_contact_consent (phone, whatsapp_reservas, tipo, restaurant_id, source, motivo, idioma, updated_at)
+       VALUES ($1, $2, 'estabelecimento', $3, $4, $5, $6, NOW())
+       ON CONFLICT (phone) DO UPDATE
+         SET tipo = 'estabelecimento',
+             restaurant_id = COALESCE(aria_contact_consent.restaurant_id, EXCLUDED.restaurant_id),
+             whatsapp_reservas = CASE WHEN aria_contact_consent.restaurant_id IS NULL OR aria_contact_consent.restaurant_id = EXCLUDED.restaurant_id
+                                      THEN EXCLUDED.whatsapp_reservas ELSE aria_contact_consent.whatsapp_reservas END,
+             source = EXCLUDED.source, motivo = EXCLUDED.motivo,
+             idioma = COALESCE(EXCLUDED.idioma, aria_contact_consent.idioma), updated_at = NOW()`,
+      [p.phone, p.ligado, p.restaurantId, p.source, p.motivo ?? null, p.idioma ?? null],
+    );
+    // 2. a ligação casa⇄telefone, que vence a linha legada para este par (inclusive para desligar).
+    await client.query(
+      `INSERT INTO ${TABELA_LIGACAO} (restaurant_id, phone, whatsapp_reservas, idioma, source, motivo, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, NOW())
+       ON CONFLICT (restaurant_id, phone) DO UPDATE
+         SET whatsapp_reservas = EXCLUDED.whatsapp_reservas, idioma = COALESCE(EXCLUDED.idioma, ${TABELA_LIGACAO}.idioma),
+             source = EXCLUDED.source, motivo = EXCLUDED.motivo, updated_at = NOW()`,
+      [p.restaurantId, p.phone, p.ligado, p.idioma ?? null, p.source, p.motivo ?? null],
+    );
+    await client.query("COMMIT");
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+  return { ligacao: true };
 }
 
 export async function isOptedOut(phone: string): Promise<boolean> {
@@ -1391,10 +1485,8 @@ const SELECT_PENDENCIA = `
 // telefone utilizável recebe a mesma carta pelo e-mail do pedido. Por isso a lista deixa de exigir telefone.
 const CLIENTE_ALCANCAVEL = `(${TELEFONE_CLIENTE} IS NOT NULL OR u.email IS NOT NULL)`;
 const HORA_LOCAL_DA_MESA = `((r.booking_date + COALESCE(r.reservation_time, '00:00'::time)) AT TIME ZONE COALESCE(z.name, 'UTC'))`;
-const CASA_MARCADA = `EXISTS (SELECT 1 FROM public.aria_contact_consent c
-                       WHERE c.restaurant_id = r.restaurant_id AND c.tipo = 'estabelecimento'
-                         AND c.whatsapp_reservas AND COALESCE(c.outbound_opted_out, false) = false
-                         AND COALESCE(c.whatsapp_indisponivel, false) = false)`;
+// v26 (ADR-020): "casa marcada" olha a ligação casa⇄telefone quando ela existe (casaTelefones.ts).
+const casaMarcada = async () => sqlCasaMarcada(await temTabelaLigacaoCasas(), "r");
 
 /**
  * Pedido pendente há ≥ `minAgeHours`, com a mesa a ≥ `minHoursAhead`, ainda sem a marca `kind`.
@@ -1411,7 +1503,7 @@ export async function getPendingForNudge(
     `${SELECT_PENDENCIA}
        AND r.created_date < NOW() - ($3 || ' hours')::interval
        AND ${HORA_LOCAL_DA_MESA} > NOW() + ($4 || ' hours')::interval
-       AND ${soCasasMarcadas ? CASA_MARCADA : CLIENTE_ALCANCAVEL}
+       AND ${soCasasMarcadas ? await casaMarcada() : CLIENTE_ALCANCAVEL}
      ORDER BY r.created_date ASC
      LIMIT 100`,
     [kind, statuses.map(normalizarStatus), String(minAgeHours), String(minHoursAhead)],
@@ -1473,7 +1565,7 @@ export async function getAgendaAmanhaCasas(localHour: number, statuses: string[]
       WHERE lower(btrim(r.booking_status)) = ANY($1::text[])
         AND r.booking_date = (NOW() AT TIME ZONE z.name)::date + 1
         AND EXTRACT(HOUR FROM (NOW() AT TIME ZONE z.name)) >= $2::int
-        AND ${CASA_MARCADA}
+        AND ${await casaMarcada()}
         AND NOT EXISTS (SELECT 1 FROM public.aria_reminders_sent s
                          WHERE s.kind = 'venue_agenda'
                            AND s.reservation_code = 'AG' || r.restaurant_id || '-' || to_char(r.booking_date, 'YYYYMMDD'))
