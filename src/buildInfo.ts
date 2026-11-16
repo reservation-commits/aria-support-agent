@@ -6,4 +6,4 @@
  * antiga — `/health` respondia apenas `{ok:true}`. Uma correção que não se pode verificar
  * não está verificada.
  */
-export const BUILD = "2026-11-10-v26-um-telefone-varias-casas";
+export const BUILD = "2026-11-14-v27-alerta-equipe-instagram";

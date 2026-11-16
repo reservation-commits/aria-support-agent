@@ -51,6 +51,8 @@ function limparFilaDeEscalacao(): void {
 }
 import { tratarPedidoAcompanhamento } from "./optIn.js";
 import { alertaDeBoot, alertaOperadorLigado } from "./alertaOperador.js";
+import { alertaEquipeLigado, alertarEquipe } from "./alertaEquipe.js";
+import { lerEquipe, validarPedido } from "./alertaEquipeRegra.js";
 import { registrarSaida } from "./outboundLog.js";
 import { parsePayloadEvento } from "./eventFormat.js";
 import { avaliarTelefone, podeReceberWhatsApp } from "./phoneQuality.js";
@@ -138,6 +140,9 @@ app.get("/health", (_req, res) => {
       vesperaCasa: config.venueBriefing.enabled && !!config.venueBriefing.template,
       agendaCasa: !!config.venueAgenda.template,
       alertaOperador: alertaOperadorLigado(),
+      // v27: avisos a pessoas da equipe pedidos por outros agentes (só os NOMES, nunca os números).
+      alertaEquipe: alertaEquipeLigado(),
+      alertaEquipePessoas: Object.keys(lerEquipe(config.teamAlert.to)),
     },
     // v20: os NOMES dos templates, os idiomas e o teto que este container carregou. Em 05/10 duas
     // variáveis apontavam para templates que só existiam num idioma e ninguém via de fora; com
@@ -335,6 +340,25 @@ app.post("/webhook/consent", (req, res) => {
       console.error("[consent] gravação falhou", err);
       res.status(500).json({ ok: false, motivo: "erro", detalhe: "falha interna" });
     });
+});
+
+// v27: outro agente (Olheiro do Instagram) pede um aviso a alguém da equipe. Só nomes da lista, nunca número.
+app.post("/webhook/alerta-equipe", (req, res) => {
+  const veredito = verificarSegredoWebhook({
+    habilitado: !!config.teamAlert.secret,
+    esperado: config.teamAlert.secret,
+    fornecido: req.header("x-aria-secret"),
+  });
+  if (veredito !== "ok") {
+    res.sendStatus(STATUS_DE[veredito]);
+    return;
+  }
+  const v = validarPedido(req.body, lerEquipe(config.teamAlert.to));
+  if (!v.ok) {
+    res.status(400).json({ ok: false, motivo: v.motivo });
+    return;
+  }
+  void alertarEquipe(v.pedido).then((r) => res.status(r.ok ? 200 : 502).json(r));
 });
 
 app.post("/webhook/reservation-event", (req, res) => {

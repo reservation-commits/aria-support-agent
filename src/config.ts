@@ -325,6 +325,17 @@ export const config = {
     onBoot: (process.env.OPERATOR_ALERT_ON_BOOT ?? "true").toLowerCase() !== "false",
   },
 
+  teamAlert: {
+    // v27 (14/11/2026): outro agente pede à Aria para avisar alguém da equipe (POST /webhook/alerta-equipe).
+    // Lista fechada "nome=+33…,nome=+55…": quem chama manda o nome, nunca o número. Sem segredo = rota 404.
+    to: (process.env.TEAM_ALERT_WHATSAPP ?? "").trim(),
+    secret: (process.env.TEAM_ALERT_SECRET ?? "").trim(),
+    // Vazio = o template e o idioma do alerta ao operador (já aprovados na Meta).
+    template: (process.env.TEAM_ALERT_TEMPLATE ?? "").trim(),
+    locale: (process.env.TEAM_ALERT_LOCALE ?? "").trim(),
+    maxPerHour: Number(process.env.TEAM_ALERT_MAX_PER_HOUR ?? 12),
+  },
+
   scope: {
     // Bloqueio de escopo: a Aria só responde clientes e estabelecimentos sobre
     // assuntos da plataforma. Newsletters, marketing, propaganda e relatórios
