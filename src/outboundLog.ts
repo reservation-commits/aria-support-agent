@@ -22,7 +22,8 @@
 
 import { pool } from "./db.js";
 
-export type OrigemSaida = "evento" | "reminder" | "briefing" | "review" | "alerta";
+// v28 (ADR-022): "atendimento" = saídas decididas no atendimento (ficha à casa, carta de recusa, cartão exigido).
+export type OrigemSaida = "evento" | "reminder" | "briefing" | "review" | "alerta" | "atendimento";
 
 export type RegistroSaida = {
   origem: OrigemSaida;

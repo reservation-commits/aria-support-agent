@@ -31,7 +31,55 @@ import {
   sendInteractiveList,
   sendLocation,
 } from "./whatsapp.js";
-import { sanitizeReply, motivoDeBloqueio } from "./format.js";
+import { sanitizeReply, motivoDeBloqueio, outboundGate } from "./format.js";
+// v28 (ADR-022): ficha da reserva à casa, carta de recusa ao cliente, identidade da casa no WhatsApp, registro de saída.
+import { clienteDaReserva, marcarPrefCasa } from "./db.js";
+import { fichaReservaParaCasa, cartaRecusaAoCliente, limparMotivo } from "./fichaReserva.js";
+import { identificarEstabelecimento } from "./venueIdentity.js";
+import { enviarEmailProativo } from "./emailChannel.js";
+import { registrarSaida } from "./outboundLog.js";
+import { languageForPhone, type BaseLang } from "./locale.js";
+import { config } from "./config.js";
+
+/**
+ * v28 (ADR-022 §4): a casa recusou — o cliente recebe o motivo que a casa deu, pelo e-mail dele, no idioma dele.
+ * Texto fixo (fichaReserva.ts) e porta de saída antes de sair. Nunca lança: falha vira registro.
+ */
+async function avisarClienteDaRecusa(code: string, motivo: string, reservaPlataforma: { restaurant?: { name?: string }; date: string; time: string }): Promise<{ enviado: boolean; motivo?: string }> {
+  try {
+    const c = await clienteDaReserva(code);
+    const to = String(c?.customer_email ?? "").trim().toLowerCase();
+    if (!c || !to.includes("@")) {
+      await registrarSaida({ origem: "atendimento", desfecho: "sem_email_cliente", evento: "recusa_casa:email", reservationCode: code, motivo: "cliente sem e-mail no cadastro" });
+      return { enviado: false, motivo: "cliente sem e-mail" };
+    }
+    if (!config.email.enabled) {
+      await registrarSaida({ origem: "atendimento", desfecho: "canal_desligado", evento: "recusa_casa:email", reservationCode: code, motivo: "EMAIL_ENABLED=false" });
+      return { enviado: false, motivo: "canal de e-mail desligado" };
+    }
+    const idioma: BaseLang = languageForPhone(String(c.customer_phone ?? ""), "en");
+    const carta = cartaRecusaAoCliente(idioma, {
+      nome: String(c.customer_name ?? "").trim().split(/\s+/)[0] || "",
+      restaurante: c.restaurant_name ?? reservaPlataforma.restaurant?.name ?? "",
+      data: c.booking_date || reservaPlataforma.date,
+      hora: (c.reservation_time ?? reservaPlataforma.time ?? "").slice(0, 5),
+      motivo,
+      linkAlternativas: `${process.env.TWK_SITE_URL ?? "https://theworldkeys.com"}/users/reservations`,
+    });
+    const porta = outboundGate(carta.corpo);
+    if (!porta.ok) {
+      await registrarSaida({ origem: "atendimento", desfecho: "retida_portao", evento: "recusa_casa:email", reservationCode: code, motivo: porta.motivo, locale: idioma });
+      return { enviado: false, motivo: `retida pela porta: ${porta.motivo}` };
+    }
+    const ok = await enviarEmailProativo({ to, subject: carta.assunto, threadId: null, messageIdHeader: null, references: null, gmailMessageId: null, mailbox: config.email.address }, carta.corpo, idioma);
+    await registrarSaida({ origem: "atendimento", desfecho: ok ? "enviado" : "falha_envio", evento: "recusa_casa:email", reservationCode: code, motivo: ok ? `motivo da casa: ${motivo.slice(0, 120)}` : "envio falhou", locale: idioma, template: "email" });
+    return { enviado: ok, motivo: ok ? undefined : "envio falhou" };
+  } catch (err) {
+    const m = err instanceof Error ? err.message : String(err);
+    await registrarSaida({ origem: "atendimento", desfecho: "erro", evento: "recusa_casa:email", reservationCode: code, motivo: m.slice(0, 200) }).catch(() => {});
+    return { enviado: false, motivo: m };
+  }
+}
 
 /**
  * Texto que sai por uma tool send_* (lista, botões, CTA) chega ao aparelho antes
@@ -630,16 +678,59 @@ async function _execTool(
         });
         return { ok: true, data: res };
       }
+      case "send_reservation_details_to_venue": {
+        // v28 (ADR-022 §2/§3): só a casa da reserva recebe a ficha; o telefone só quando ela exigiu (include_phone).
+        const code = String(input.reservation_code ?? "").trim().toUpperCase();
+        const idioma = (["pt", "en", "es", "fr", "it", "de"].includes(String(input.language)) ? String(input.language) : "en") as BaseLang;
+        const reason = String(input.reason ?? "");
+        if (reason.length < 8) return { ok: false, error: "reason obrigatório: cite o trecho da mensagem da casa." };
+        if (!code) return { ok: false, error: "reservation_code obrigatório." };
+        const c = await clienteDaReserva(code);
+        if (!c) return { ok: false, error: `reserva ${code} não encontrada; peça à casa o código que aparece na notificação.` };
+        let casaConfere = false;
+        if (identity?.channel === "email" && trustedEmail) {
+          const info = c.restaurant_id ? await getRestaurantInfo(c.restaurant_id) : [];
+          const catalogEmail = (info[0] as { email_for_reservations?: string } | undefined)?.email_for_reservations ?? null;
+          casaConfere = emailDomainMatches(trustedEmail, catalogEmail);
+        } else if (identity?.channel === "whatsapp" && trustedPhone) {
+          const casa = await identificarEstabelecimento(trustedPhone);
+          casaConfere = !!casa && [casa, ...(casa.outras ?? [])].some((x) => x.restaurantId === String(c.restaurant_id));
+        }
+        if (!casaConfere) {
+          return identityRefusal("Quem escreve não é a casa desta reserva (e-mail do catálogo ou número ligado à casa) — a ficha não sai. Oriente a casa a responder pelo link do pedido (theworldkeys.com/r/<código>).");
+        }
+        const incluirTelefone = input.include_phone === true;
+        const ficha = fichaReservaParaCasa(idioma, {
+          codigo: c.reservation_code,
+          cliente: String(c.customer_name ?? "").trim() || "—",
+          data: c.booking_date,
+          hora: (c.reservation_time ?? "").slice(0, 5),
+          pessoas: Number(c.people ?? 0),
+          telefone: incluirTelefone ? (c.customer_phone ?? null) : null,
+          pedido: c.booking_details ?? null,
+          restaurante: c.restaurant_name ?? null,
+        });
+        if (trustedEmail) {
+          await marcarPrefCasa(trustedEmail, incluirTelefone ? "exige_telefone" : "sem_link", c.restaurant_id ?? null).catch(() => {});
+        }
+        await registrarSaida({ origem: "atendimento", desfecho: "ficha_montada", evento: incluirTelefone ? "ficha_casa:com_telefone" : "ficha_casa:sem_link", reservationCode: c.reservation_code, motivo: (incluirTelefone ? "casa_exige_telefone: " : "casa_sem_link: ") + reason.slice(0, 160), locale: idioma }).catch(() => {});
+        await logAttendanceEvent({
+          description: `FICHA DA RESERVA À CASA [${incluirTelefone ? "com telefone" : "sem link"}] ${c.reservation_code} · ${c.restaurant_name ?? c.restaurant_id} · motivo: ${reason.slice(0, 160)}`,
+          restaurantId: c.restaurant_id ?? null,
+          reservationId: null,
+        }).catch(() => {});
+        return { ok: true, data: { ficha, telefone_incluido: incluirTelefone && !!c.customer_phone, instrucao: "Cole a ficha inteira na resposta à casa, sem alterar os dados, e feche com o convite à conta gratuita em uma linha." } };
+      }
       case "manage_reservation": {
-        // Só o canal de e-mail e só o restaurante da reserva podem decidir por ela (ADR-014).
-        if (identity?.channel !== "email" || !trustedEmail) {
-          return identityRefusal("manage_reservation só existe no canal de e-mail, para respostas do restaurante.");
+        // Só o restaurante da reserva decide por ela (ADR-014): e-mail da casa do catálogo ou, desde a v28, número ligado à casa.
+        if (!(identity?.channel === "email" && trustedEmail) && !(identity?.channel === "whatsapp" && trustedPhone)) {
+          return identityRefusal("manage_reservation só vale para a resposta do restaurante (e-mail da casa ou WhatsApp ligado à casa).");
         }
         const code = String(input.reservation_code ?? "").trim().toUpperCase();
         const action = String(input.action ?? "");
         const newTime = input.new_time ? String(input.new_time) : undefined;
         const reason = String(input.reason ?? "");
-        if (reason.length < 8) return { ok: false, error: "reason obrigatório: cite o trecho do e-mail da casa." };
+        if (reason.length < 8) return { ok: false, error: "reason obrigatório: cite o trecho da mensagem da casa." };
         let reserva;
         try {
           reserva = await fetchReservation(code);
@@ -647,29 +738,43 @@ async function _execTool(
           return { ok: false, error: `não consegui ler a reserva ${code} na plataforma: ${e instanceof Error ? e.message : e}` };
         }
         const rid = String(reserva.restaurant?.restaurant_id ?? "");
-        const info = rid ? await getRestaurantInfo(rid) : [];
-        const catalogEmail = (info[0] as { email_for_reservations?: string } | undefined)?.email_for_reservations ?? reserva.restaurant?.email_for_reservations ?? null;
-        if (!emailDomainMatches(trustedEmail, catalogEmail)) {
+        let casaConfere = false;
+        if (identity?.channel === "email" && trustedEmail) {
+          const info = rid ? await getRestaurantInfo(rid) : [];
+          const catalogEmail = (info[0] as { email_for_reservations?: string } | undefined)?.email_for_reservations ?? reserva.restaurant?.email_for_reservations ?? null;
+          casaConfere = emailDomainMatches(trustedEmail, catalogEmail);
+        } else if (trustedPhone) {
+          const casa = await identificarEstabelecimento(trustedPhone);
+          casaConfere = !!casa && [casa, ...(casa.outras ?? [])].some((x) => x.restaurantId === rid);
+        }
+        if (!casaConfere) {
           return identityRefusal(
-            "O remetente não é o e-mail de reservas desta casa no catálogo — não posso aplicar a decisão por e-mail. Oriente o restaurante a responder pelo link do pedido (theworldkeys.com/r/<código>).",
+            "Quem escreve não é a casa desta reserva (e-mail de reservas do catálogo, ou número ligado à casa) — não posso aplicar a decisão. Oriente o restaurante a responder pelo link do pedido (theworldkeys.com/r/<código>).",
           );
         }
+        const canal = identity?.channel === "email" ? "E-MAIL" : "WHATSAPP";
         const out = await manageReservation({ code, action: action as "accept" | "decline" | "reschedule", newTime });
         await logAttendanceEvent({
-          description: `RESTAURANTE POR E-MAIL [${action}${newTime ? " " + newTime : ""}] ${code} · ${reserva.restaurant?.name ?? rid} · motivo: ${reason.slice(0, 160)} · ${out.ok ? "ok status=" + out.status : "erro: " + out.error}`,
+          description: `RESTAURANTE POR ${canal} [${action}${newTime ? " " + newTime : ""}] ${code} · ${reserva.restaurant?.name ?? rid} · motivo: ${reason.slice(0, 160)} · ${out.ok ? "ok status=" + out.status : "erro: " + out.error}`,
           restaurantId: rid || null,
           reservationId: null,
         }).catch(() => {});
         if (!out.ok) return out;
-        return { ok: true, data: { applied: action, new_time: newTime ?? null, status_now: out.status, note: action === "reschedule" ? "O cliente recebeu e-mail com Aceitar/Recusar o novo horário; o status muda quando ele decidir." : "Cliente avisado pela plataforma." } };
+        // v28 (ADR-022 §4): na recusa, o cliente recebe o motivo da casa, pelo e-mail dele, além do aviso padrão da plataforma.
+        let clienteMotivo: { enviado: boolean; motivo?: string } | null = null;
+        if (action === "decline") clienteMotivo = await avisarClienteDaRecusa(code, limparMotivo(reason), reserva);
+        return { ok: true, data: { applied: action, new_time: newTime ?? null, status_now: out.status, cliente_avisado_com_motivo: clienteMotivo, note: action === "reschedule" ? "O cliente recebeu e-mail com Aceitar/Recusar o novo horário; o status muda quando ele decidir." : action === "decline" ? (clienteMotivo?.enviado ? "Cliente avisado pela plataforma e, por e-mail, com o motivo da casa." : `Cliente avisado pela plataforma; a carta com o motivo não saiu (${clienteMotivo?.motivo ?? "?"}).`) : "Cliente avisado pela plataforma." } };
       }
       case "escalate_to_human": {
         const phone = trustedPhone ?? trustedEmail ?? String(input.customer_phone ?? "");
         // Fonte de verdade do painel: tabela própria aria_escalations.
         // Fail-closed: se este INSERT falhar, ninguém do time seria avisado —
         // devolve erro para o modelo comunicar o cliente e tentar de novo.
+        // v28 (ADR-022): o servidor decide a classe. Só JURIDICO fica na fila humana; REMOCAO/CORRECAO viram caso do
+        // MAESTRO; o resto é gravado como telemetria e o modelo recebe a instrução de resolver.
+        let decisao;
         try {
-          await logEscalation({
+          decisao = await logEscalation({
             tag: String(input.tag),
             summary: String(input.summary ?? ""),
             phone,
@@ -698,7 +803,13 @@ async function _execTool(
           reservation_code: input.reservation_code,
         });
 
-        return { ok: true, data: { escalated: true, tag: input.tag } };
+        if (decisao.classe === "telemetria") {
+          return { ok: true, data: { escalated: false, registrado: "telemetria", tag: input.tag, instrucao: "ADR-022: isto não é caso humano e ninguém vai ler. Resolva AGORA pelas ferramentas (manage_reservation, send_reservation_details_to_venue, get_restaurant_booking_link, log_attendance_event) e responda ao destinatário com o próximo passo concreto, sem citar fila nem equipe." } };
+        }
+        if (decisao.classe === "agente") {
+          return { ok: true, data: { escalated: false, registrado: "caso_do_maestro", tag: decisao.tag, instrucao: "Caso registrado para o MAESTRO executar (retenção e exclusão, ADR-018). Responda à casa reconhecendo o pedido, sem prazo e sem oferta." } };
+        }
+        return { ok: true, data: { escalated: true, tag: decisao.tag, motivo: decisao.motivo } };
       }
       default:
         return { ok: false, error: `Unknown tool: ${name}` };

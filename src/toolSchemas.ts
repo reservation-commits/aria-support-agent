@@ -453,24 +453,15 @@ export const tools: Anthropic.Tool[] = [
   {
     name: "escalate_to_human",
     description:
-      "Escalar para a equipe humana com tag e SLA. SEMPRE comunique ao cliente o próximo passo e o prazo antes de chamar (ou na mesma mensagem). Tags válidas: URGENTE, PENDENTE_12H, MODIFICACAO, PEDIDO_ESPECIAL, ACESSIBILIDADE, PARCEIRO_B2B, REMOCAO_LISTAGEM (estabelecimento pede para sair / não consentiu / proteção de dados — FLUXO 7), CORRECAO_LISTAGEM (estabelecimento pede correção de dados da página).",
+      "ADR-022 (2/12/2026): a fila humana recebe SÓ o jurídico. Tags: JURIDICO (advogado, processo, notificação formal, CNIL/GDPR/autoridade de dados, imprensa, marca, acusação de fraude ou difamação, remoção com base jurídica) — a única que uma pessoa lê; REMOCAO_LISTAGEM e CORRECAO_LISTAGEM — registram o CASO para o MAESTRO executar (retenção e exclusão, ADR-018), não chamam ninguém. Qualquer outra situação você resolve pelas ferramentas; se chamar com outra tag, o servidor grava só como telemetria e devolve a instrução de resolver.",
     input_schema: {
       type: "object",
       properties: {
         tag: {
           type: "string",
-          enum: [
-            "URGENTE",
-            "PENDENTE_12H",
-            "MODIFICACAO",
-            "PEDIDO_ESPECIAL",
-            "ACESSIBILIDADE",
-            "PARCEIRO_B2B",
-            "REMOCAO_LISTAGEM",
-            "CORRECAO_LISTAGEM",
-          ],
+          enum: ["JURIDICO", "REMOCAO_LISTAGEM", "CORRECAO_LISTAGEM"],
         },
-        summary: { type: "string", description: "Resumo curto do caso para a equipe humana" },
+        summary: { type: "string", description: "Resumo curto do caso (para o jurídico: quem, o que foi dito literalmente, qual reserva ou página)" },
         customer_phone: { type: "string", description: "WhatsApp do cliente (E.164)" },
         reservation_code: { type: "string" },
       },
@@ -478,16 +469,31 @@ export const tools: Anthropic.Tool[] = [
     },
   },
   {
+    name: "send_reservation_details_to_venue",
+    description:
+      "ADR-022 (2/12/2026). Monta a FICHA DA RESERVA para o RESTAURANTE quando ele diz que não pode abrir links (política de segurança, firewall) ou que só aceita a reserva com o telefone do cliente. O servidor confere que quem escreve é a casa da reserva (e-mail do catálogo ou número ligado à casa), lê a reserva, e devolve o texto pronto no idioma pedido: código, nome do cliente, data, hora em AM/PM, pessoas, pedido especial e — só com include_phone=true e só quando a casa EXIGIU — o telefone do cliente; termina com a pergunta única (confirmam? responder a este e-mail com SIM ou NÃO e o motivo). Cole o texto devolvido INTEIRO na sua resposta à casa, sem alterar os dados. O servidor marca a casa (sem_link / exige_telefone) e registra a saída.",
+    input_schema: {
+      type: "object",
+      properties: {
+        reservation_code: { type: "string", description: "Código da reserva citado na conversa (ex.: VK6BEDL6)" },
+        include_phone: { type: "boolean", description: "true SÓ se a casa disse que precisa do telefone do cliente para aceitar" },
+        language: { type: "string", enum: ["pt", "en", "es", "fr", "it", "de"], description: "Idioma em que a casa escreveu" },
+        reason: { type: "string", description: "Trecho literal da mensagem da casa que pede os dados ou diz que não abre links" },
+      },
+      required: ["reservation_code", "language", "reason"],
+    },
+  },
+  {
     name: "manage_reservation",
     description:
-      "SÓ NO CANAL DE E-MAIL e SÓ quando quem escreve é o RESTAURANTE respondendo a um pedido de mesa (thread 'Great news!…'/'Pending Request…'). Aplica a decisão da casa pela plataforma, exatamente como o botão do /r/: accept (aceita), decline (recusa) ou reschedule + new_time HH:MM (propõe outro horário — o cliente recebe e-mail com Aceitar/Recusar e decide; o status só muda quando ele clicar). O servidor confere que o remetente é o e-mail da casa no catálogo; se não for, recusa e você orienta a casa a usar o link do /r/. Depois de chamar, responda ao restaurante: agradeça, diga que o cliente foi avisado e inclua o convite à conta gratuita (2 minutos).",
+      "Quando quem escreve é o RESTAURANTE respondendo a um pedido de mesa (e-mail da casa do catálogo, ou — desde a v28 — WhatsApp de um número ligado à casa), aplica a decisão da casa pela plataforma, exatamente como o botão do /r/: accept (aceita), decline (recusa) ou reschedule + new_time HH:MM (propõe outro horário — o cliente recebe e-mail com Aceitar/Recusar e decide; o status só muda quando ele clicar). O servidor confere a identidade da casa; se não bater, recusa e você orienta a casa a usar o link do /r/. Na RECUSA, o servidor avisa o cliente com o MOTIVO que a casa deu (reason) — escreva o motivo como a casa disse, em uma frase, sem dados internos. Depois de chamar, responda ao restaurante: agradeça, diga que o cliente foi avisado e inclua o convite à conta gratuita (2 minutos).",
     input_schema: {
       type: "object",
       properties: {
         reservation_code: { type: "string", description: "Código da reserva citado na thread (ex.: VK6BEDL6)" },
         action: { type: "string", enum: ["accept", "decline", "reschedule"] },
         new_time: { type: "string", description: "Só para reschedule: HH:MM (24h). Se a casa deu uma janela ou dois turnos, escolha o mais próximo do horário pedido pelo cliente." },
-        reason: { type: "string", description: "Trecho literal do e-mail da casa que justifica a ação" },
+        reason: { type: "string", description: "Trecho literal da mensagem da casa que justifica a ação; na recusa, é o motivo que o cliente vai ler (uma frase, sem dados internos)" },
       },
       required: ["reservation_code", "action", "reason"],
     },

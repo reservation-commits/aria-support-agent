@@ -1,3 +1,4 @@
+import { decidirEscalacao, NOTA_ENCERRAMENTO_ADR022 } from "./escalacaoRegra.js";
 import pg from "pg";
 import { decidirEnvioWhatsApp, type DecisaoConsentimento, type LinhaConsentimento } from "./consentRegra.js";
 import { sqlCasaMarcada, sqlCasasDoNumero, sqlDestinatariosCasa, TABELA_LIGACAO, type CasaDoNumero, type LinhaDestinatarioCasa } from "./casaTelefones.js";
@@ -813,17 +814,33 @@ export async function saveExperienceReview(input: SaveReviewInput) {
 
 // ─── Escalações para humano ───────────────────────────────────────────────────
 
+/**
+ * v28 (ADR-022, 2/12/2026): TODA escalação passa por `decidirEscalacao`. Humano (JURIDICO) e caso de agente
+ * (REMOCAO/CORRECAO_LISTAGEM, fila do MAESTRO) nascem abertos com dono; o resto nasce já encerrado
+ * (telemetria com nota) — fica para auditoria, e o agente resolve pelas ferramentas.
+ */
+function colunasAdr022(d: ReturnType<typeof decidirEscalacao>): { status: string; resolvedBy: string | null; nota: string | null; dono: string | null } {
+  return d.classe === "telemetria"
+    ? { status: "resolved", resolvedBy: "adr-022-telemetria", nota: d.nota, dono: null }
+    : { status: "open", resolvedBy: null, nota: null, dono: d.dono };
+}
+
 export async function logEscalation(p: {
   tag: string;
   summary: string;
   phone: string;
   reservationCode?: string | null;
-}): Promise<void> {
+  /** v28: a mensagem original, para o sinal jurídico ser lido na fonte. */
+  texto?: string | null;
+}): Promise<ReturnType<typeof decidirEscalacao>> {
+  const d = decidirEscalacao({ tag: p.tag, summary: p.summary, texto: p.texto });
+  const c = colunasAdr022(d);
   await pool.query(
-    `INSERT INTO public.aria_escalations (tag, summary, phone, reservation_code)
-     VALUES ($1, $2, $3, $4)`,
-    [p.tag, p.summary, p.phone, p.reservationCode ?? null],
+    `INSERT INTO public.aria_escalations (tag, summary, phone, reservation_code, assigned_to, status, resolved_at, resolved_by, resolution_note)
+     VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $6 = 'resolved' THEN NOW() END, $7, $8)`,
+    [d.tag, p.summary, p.phone, p.reservationCode ?? null, c.dono, c.status, c.resolvedBy, c.nota],
   );
+  return d;
 }
 
 /**
@@ -838,14 +855,16 @@ export async function logEscalationUnica(p: {
   prefixos: string[];
   reservationCode?: string | null;
 }): Promise<boolean> {
+  const d = decidirEscalacao({ tag: p.tag, summary: p.summary });
+  const c = colunasAdr022(d);
   const { rows } = await pool.query(
-    `INSERT INTO public.aria_escalations (tag, summary, phone, reservation_code)
-     SELECT $1, $2, '', $3
+    `INSERT INTO public.aria_escalations (tag, summary, phone, reservation_code, assigned_to, status, resolved_at, resolved_by, resolution_note)
+     SELECT $1, $2, '', $3, $5, $6, CASE WHEN $6 = 'resolved' THEN NOW() END, $7, $8
       WHERE NOT EXISTS (
         SELECT 1 FROM public.aria_escalations e
          WHERE e.status = 'open' AND left(e.summary, 200) LIKE ANY($4::text[]))
      RETURNING id`,
-    [p.tag, p.summary, p.reservationCode ?? null, p.prefixos.map((x) => x.replace(/[\\%_]/g, "\\$&") + "%")],
+    [d.tag, p.summary, p.reservationCode ?? null, p.prefixos.map((x) => x.replace(/[\\%_]/g, "\\$&") + "%"), c.dono, c.status, c.resolvedBy, c.nota],
   );
   return rows.length > 0;
 }
@@ -863,16 +882,105 @@ export async function logEscalationAcionavel(p: {
   dono: string;
   reservationCode?: string | null;
 }): Promise<boolean> {
+  const d = decidirEscalacao({ tag: p.tag, summary: p.summary });
+  const c = colunasAdr022(d);
   const { rows } = await pool.query(
-    `INSERT INTO public.aria_escalations (tag, summary, phone, reservation_code, assigned_to)
-     SELECT $1, $2, $3, $4, $5
+    `INSERT INTO public.aria_escalations (tag, summary, phone, reservation_code, assigned_to, status, resolved_at, resolved_by, resolution_note)
+     SELECT $1, $2, $3, $4, $5, $7, CASE WHEN $7 = 'resolved' THEN NOW() END, $8, $9
       WHERE NOT EXISTS (
         SELECT 1 FROM public.aria_escalations e
          WHERE e.status = 'open' AND left(e.summary, 200) LIKE $6)
      RETURNING id`,
-    [p.tag, p.summary, p.phone, p.reservationCode ?? null, p.dono, p.prefixo.replace(/[\\%_]/g, "\\$&") + "%"],
+    [d.tag, p.summary, p.phone, p.reservationCode ?? null, c.dono ?? p.dono, p.prefixo.replace(/[\\%_]/g, "\\$&") + "%", c.status, c.resolvedBy, c.nota],
   );
   return rows.length > 0;
+}
+
+/**
+ * v28 (ADR-022 §7): encerra em lote, com nota, tudo o que estava aberto antes de `ate` — menos os casos de
+ * agente (REMOCAO/CORRECAO_LISTAGEM), que a retenção do MAESTRO lê e fecha sozinha. Idempotente; nunca apaga.
+ */
+export async function encerrarFilaAnterior(ate: Date, por = "adr-022"): Promise<number> {
+  const { rows } = await pool.query(
+    `UPDATE public.aria_escalations
+        SET status = 'resolved', resolved_at = NOW(), resolved_by = $2, resolution_note = $3
+      WHERE status = 'open' AND created_at < $1
+        AND tag NOT IN ('REMOCAO_LISTAGEM', 'CORRECAO_LISTAGEM')
+      RETURNING id`,
+    [ate.toISOString(), por, NOTA_ENCERRAMENTO_ADR022],
+  );
+  return rows.length;
+}
+
+// ─── v28 (ADR-022 §2/§3): preferências da casa, sem DDL ──────────────────────
+// A casa que não abre links ou que exige o telefone fica marcada em aria_contact_consent (dono: Suporte),
+// na linha `email:<endereço>` de tipo estabelecimento, no campo livre `motivo` ("adr022:sem_link,exige_telefone").
+
+export type PrefCasa = "sem_link" | "exige_telefone";
+
+export async function prefsCasa(emailCasa: string): Promise<PrefCasa[]> {
+  const chave = `email:${String(emailCasa ?? "").trim().toLowerCase()}`;
+  const { rows } = await pool.query<{ motivo: string | null }>(
+    `SELECT motivo FROM public.aria_contact_consent WHERE phone = $1 AND tipo = 'estabelecimento' LIMIT 1`,
+    [chave],
+  );
+  const m = rows[0]?.motivo ?? "";
+  const mm = /adr022:([a-z_,]+)/.exec(m);
+  return mm ? (mm[1].split(",").filter((x): x is PrefCasa => x === "sem_link" || x === "exige_telefone")) : [];
+}
+
+export async function marcarPrefCasa(emailCasa: string, pref: PrefCasa, restaurantId?: string | null): Promise<PrefCasa[]> {
+  const chave = `email:${String(emailCasa ?? "").trim().toLowerCase()}`;
+  const atuais = await prefsCasa(emailCasa);
+  const novas = Array.from(new Set([...atuais, pref]));
+  const motivo = `adr022:${novas.join(",")}`;
+  await pool.query(
+    `INSERT INTO public.aria_contact_consent (phone, outbound_opted_out, source, updated_at, tipo, restaurant_id, motivo)
+     VALUES ($1, false, 'aria-adr022', NOW(), 'estabelecimento', $2, $3)
+     ON CONFLICT (phone) DO UPDATE SET motivo = $3, updated_at = NOW(), restaurant_id = COALESCE(public.aria_contact_consent.restaurant_id, $2)`,
+    [chave, restaurantId ?? null, motivo],
+  );
+  return novas;
+}
+
+/** v28: o cliente de uma reserva (nome, e-mail, telefone), pelo código — para a ficha à casa e a carta de desfecho. */
+export async function clienteDaReserva(code: string): Promise<{ reservation_code: string; booking_date: string; reservation_time: string | null; people: number | null; booking_details: string | null; restaurant_name: string | null; restaurant_id: string | null; customer_name: string | null; customer_email: string | null; customer_phone: string | null } | null> {
+  const normalized = String(code ?? "").trim().toUpperCase().replace(/^TWK-/, "");
+  const { rows } = await pool.query(
+    `SELECT r.reservation_code, to_char(r.booking_date, 'YYYY-MM-DD') AS booking_date, r.reservation_time::text AS reservation_time,
+            r.people, r.booking_details, r.restaurant_id, d.name AS restaurant_name,
+            u.name AS customer_name, u.email AS customer_email, u.phone AS customer_phone
+       FROM public.reservations r
+       JOIN public.db_restaurants d ON r.restaurant_id = d.restaurant_id
+       LEFT JOIN nextauth."User" u ON r.customer_id = u.id
+      WHERE UPPER(r.reservation_code) IN ($1, $2)
+      ORDER BY r.booking_date DESC NULLS LAST
+      LIMIT 1`,
+    [normalized, `TWK-${normalized}`],
+  );
+  return rows[0] ?? null;
+}
+
+/** v28 (ADR-022 §6): a reserva viva de um aviso de sistema (casa + data + cliente), para avisar o cliente certo. */
+export async function reservaPorCasaDataCliente(p: { casa: string | null; cliente: string | null; dataMesa: string | null }): Promise<{ reservation_code: string; booking_date: string; reservation_time: string | null; restaurant_name: string | null; customer_name: string | null; customer_email: string | null; customer_phone: string | null } | null> {
+  if (!p.casa || !p.cliente) return null;
+  const m = /(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})/.exec(p.dataMesa ?? "");
+  const data = m ? `${m[3]}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}` : null;
+  const { rows } = await pool.query(
+    `SELECT r.reservation_code, to_char(r.booking_date, 'YYYY-MM-DD') AS booking_date, r.reservation_time::text AS reservation_time,
+            d.name AS restaurant_name, u.name AS customer_name, u.email AS customer_email, u.phone AS customer_phone
+       FROM public.reservations r
+       JOIN public.db_restaurants d ON r.restaurant_id = d.restaurant_id
+       LEFT JOIN nextauth."User" u ON r.customer_id = u.id
+      WHERE r.expired_at IS NULL
+        AND d.name ILIKE '%' || $1 || '%'
+        AND u.name ILIKE '%' || $2 || '%'
+        AND ($3::date IS NULL OR r.booking_date = $3::date)
+      ORDER BY r.booking_date ASC
+      LIMIT 1`,
+    [p.casa, p.cliente.split(/\s+/)[0], data],
+  );
+  return rows[0] ?? null;
 }
 
 /**

@@ -40,14 +40,22 @@ import { startCompromissos } from "./compromissos.js";
 import { startReservationWatch } from "./watcher.js";
 import { avisoSeEstabelecimento } from "./venueIdentity.js";
 import { atualizarStatusEntrega, motivoBloqueio } from "./deliveryStatus.js";
-import { marcarWhatsAppIndisponivel, limparWhatsAppIndisponivel, logEscalationUnica, logEscalation, getConsentRow, reabrirLembretesDoCliente, fecharEscalacoesTelemetria } from "./db.js";
+import { marcarWhatsAppIndisponivel, limparWhatsAppIndisponivel, logEscalationUnica, logEscalation, getConsentRow, reabrirLembretesDoCliente, fecharEscalacoesTelemetria, encerrarFilaAnterior } from "./db.js";
 import { DIAS_VENCIMENTO, PREFIXOS_TELEMETRIA, PREFIXOS_VENCEM } from "./escalacaoRegra.js";
 
 // v22 (plano B4): na subida, a fila de escalação volta a ser fila — fecha com nota o que é telemetria ou venceu.
+// v28 (ADR-022 §7): com ESCALACOES_ENCERRAR_ATE=AAAA-MM-DD, encerra em lote (nunca apaga) tudo o que estava aberto
+// antes dessa data, menos os casos de agente (REMOCAO/CORRECAO_LISTAGEM, que a retenção do MAESTRO fecha). Idempotente.
 function limparFilaDeEscalacao(): void {
   void fecharEscalacoesTelemetria([...PREFIXOS_TELEMETRIA], [...PREFIXOS_VENCEM], DIAS_VENCIMENTO)
     .then((n) => { if (n) console.log(`[escalacoes] ${n} escalação(ões) fechada(s) como telemetria/vencida (B4)`); })
     .catch((err) => console.warn("[escalacoes] limpeza da fila falhou:", err instanceof Error ? err.message : err));
+  const ate = (process.env.ESCALACOES_ENCERRAR_ATE ?? "").trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(ate)) {
+    void encerrarFilaAnterior(new Date(`${ate}T00:00:00Z`))
+      .then((n) => console.log(`[escalacoes] ADR-022: ${n} escalação(ões) anterior(es) a ${ate} encerrada(s) em lote`))
+      .catch((err) => console.warn("[escalacoes] encerramento ADR-022 falhou:", err instanceof Error ? err.message : err));
+  }
 }
 import { tratarPedidoAcompanhamento } from "./optIn.js";
 import { alertaDeBoot, alertaOperadorLigado } from "./alertaOperador.js";

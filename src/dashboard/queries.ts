@@ -261,6 +261,19 @@ export async function listEscalations(limit = 50) {
   return rows;
 }
 
+/** v28 (ADR-022 §7): o botão do painel — encerra em lote o que estava aberto até agora, menos os casos de agente. */
+export async function encerrarEscalacoesAbertas(operator: string): Promise<number> {
+  const { rows } = await pool.query(
+    `UPDATE public.aria_escalations
+        SET status = 'resolved', resolved_at = NOW(), resolved_by = $1,
+            resolution_note = 'encerrada em lote por decisão de 2/12/2026 (ADR-022): caso resolvível pelos agentes; reaberta só se o contato voltar'
+      WHERE status = 'open' AND tag NOT IN ('REMOCAO_LISTAGEM', 'CORRECAO_LISTAGEM')
+      RETURNING id`,
+    [`${operator} · adr-022`],
+  );
+  return rows.length;
+}
+
 export async function getEscalation(id: number) {
   const { rows } = await pool.query(
     `SELECT id, created_at, tag, summary, phone, reservation_code, status,

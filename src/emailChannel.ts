@@ -28,7 +28,13 @@ import { responderComRevisao } from "./entrega.js";
 import { identificarEstabelecimentoPorEmail } from "./venueIdentity.js";
 import { pareceNotificacaoDeReserva } from "./venueIdentityRegra.js";
 import { detectarAvisoOperacional, prefixoAviso, resumoAviso } from "./avisoOperacional.js";
-import { logEscalationAcionavel } from "./db.js";
+import { logEscalationAcionavel, prefsCasa, marcarPrefCasa, reservaPorCasaDataCliente } from "./db.js";
+// v28 (ADR-022): sinais da casa (exige telefone / não abre links) e carta do cartão exigido ao cliente.
+import { casaExigeTelefone, casaSemLink } from "./escalacaoRegra.js";
+import { cartaCartaoExigidoAoCliente } from "./fichaReserva.js";
+import { outboundGate } from "./format.js";
+import { registrarSaida } from "./outboundLog.js";
+import { languageForPhone } from "./locale.js";
 import { emailChatId, emailIdentity } from "./identity.js";
 import { getOrRestoreHistory, setHistory } from "./sessions.js";
 import { enqueueMessage, isBusy } from "./conversationQueue.js";
@@ -524,6 +530,20 @@ async function processEmailTurn(
     }
   }
 
+  // v28 (ADR-022 §2/§3): a casa do catálogo que exige o telefone do cliente ou não abre links — o aviso de sistema
+  // manda o modelo usar a ficha (send_reservation_details_to_venue). A preferência fica marcada para os próximos pedidos.
+  const casaPorEmail = await identificarEstabelecimentoPorEmail(ctx.to);
+  let hintCasa = "";
+  if (casaPorEmail) {
+    const texto = textFromBlocks(blocks);
+    const prefs = new Set(await prefsCasa(ctx.to).catch(() => [] as Array<"sem_link" | "exige_telefone">));
+    if (casaExigeTelefone(texto)) { prefs.add("exige_telefone"); void marcarPrefCasa(ctx.to, "exige_telefone", casaPorEmail.restaurantId).catch(() => {}); }
+    if (casaSemLink(texto)) { prefs.add("sem_link"); void marcarPrefCasa(ctx.to, "sem_link", casaPorEmail.restaurantId).catch(() => {}); }
+    if (prefs.size) {
+      hintCasa = `\n[Sistema · ADR-022: esta casa (${casaPorEmail.nome}) ${prefs.has("exige_telefone") ? "só aceita reservas com o TELEFONE do cliente" : ""}${prefs.has("exige_telefone") && prefs.has("sem_link") ? " e " : ""}${prefs.has("sem_link") ? "NÃO abre links externos" : ""}. Não escale: chame send_reservation_details_to_venue com o código da reserva citado${prefs.has("exige_telefone") ? " e include_phone=true" : ""}, cole a ficha devolvida inteira na resposta e peça a decisão por reply a este e-mail.]`;
+    }
+  }
+
   const systemHint = {
     role: "user" as const,
     content: [
@@ -532,7 +552,7 @@ async function processEmailTurn(
         text:
           `[Sistema: contato via EMAIL. Endereço do remetente: ${ctx.to}. ` +
           `Nome: ${pushName ?? "não informado"}. Assunto: ${ctx.subject ?? "(sem assunto)"}. ` +
-          `Recebido na caixa: ${ctx.mailbox}. (Emails na caixa de notificações de reserva costumam ser estabelecimentos respondendo a um Pending Request — ver FLUXO 5.)]${memoryHint}`,
+          `Recebido na caixa: ${ctx.mailbox}. (Emails na caixa de notificações de reserva costumam ser estabelecimentos respondendo a um Pending Request — ver FLUXO 5.)]${memoryHint}${hintCasa}`,
       },
     ],
   };
@@ -542,13 +562,19 @@ async function processEmailTurn(
   // vai ao remetente automático. Caso Pierluigi/SevenRooms, 28/10: a Aria silenciou e a mesa quase caiu.
   const aviso = detectarAvisoOperacional({ sender: ctx.to, subject: ctx.subject, text: textFromBlocks(blocks) });
   if (aviso && aviso.tipo === "cartao_exigido") {
-    await logEscalationAcionavel({ tag: "PEDIDO_ESPECIAL", summary: resumoAviso(aviso), prefixo: prefixoAviso(aviso), dono: "fundador", phone: "" }).catch(() => {});
+    // v28 (ADR-022 §6): o cliente conclui a garantia no sistema da casa, pelo link que a casa mandou; nada passa pela
+    // TWK. Com CARTAO_EXIGIDO=humano, ou quando a reserva/cliente não é encontrada, continua humano (PAGAMENTO).
+    const texto = textFromBlocks(blocks);
+    const desfecho = await avisarClienteCartaoExigido(aviso, texto);
+    if (!desfecho.enviado) {
+      await logEscalationAcionavel({ tag: "PAGAMENTO", summary: `${resumoAviso(aviso)} · carta ao cliente não saiu: ${desfecho.motivo}`, prefixo: prefixoAviso(aviso), dono: "fundador", phone: "" }).catch(() => {});
+    }
     void logScopeBlock({
       chatId, channel: "email", sender: ctx.to, subject: ctx.subject ?? null, layer: "semantic",
-      reason: `aviso operacional (${aviso.sistema}): cartão exigido${aviso.prazo ? ` até ${aviso.prazo}` : ""} — escalado ao fundador; sem resposta ao endereço automático`,
-      snippet: textFromBlocks(blocks).slice(0, 300),
+      reason: `aviso operacional (${aviso.sistema}): cartão exigido${aviso.prazo ? ` até ${aviso.prazo}` : ""} — ${desfecho.enviado ? `cliente avisado por e-mail com o link do sistema da casa (ADR-022 §6)` : `humano (PAGAMENTO): ${desfecho.motivo}`}; sem resposta ao endereço automático`,
+      snippet: texto.slice(0, 300),
     }).catch(() => {});
-    console.warn(`[email] aviso operacional ${aviso.sistema}: ${aviso.tipo} (${aviso.casa ?? "?"}, ${aviso.dataMesa ?? "?"}) → escalação ao fundador`);
+    console.warn(`[email] aviso operacional ${aviso.sistema}: ${aviso.tipo} (${aviso.casa ?? "?"}, ${aviso.dataMesa ?? "?"}) → ${desfecho.enviado ? "cliente avisado" : `humano: ${desfecho.motivo}`}`);
     void clearPendingEmails(chatId).catch(() => {});
     return;
   }
@@ -575,7 +601,6 @@ async function processEmailTurn(
   // vez se preciso e retém com registro e escalação se ainda reprovar. Fail-closed.
   // v14: quem escreve é a CASA (e-mail de reservas do catálogo, ou resposta a uma notificação de reserva)?
   // A revisão usa a régua de parceiro — em 30/09 a régua de cliente reteve uma carta correta ao Fratelli.
-  const casaPorEmail = await identificarEstabelecimentoPorEmail(ctx.to);
   const destinatario = casaPorEmail || pareceNotificacaoDeReserva(ctx.subject) ? "estabelecimento" as const : "cliente" as const;
   const { reply, updatedHistory } = await responderComRevisao({
     history, seed, userMsg, identity, destinatario,
@@ -598,6 +623,30 @@ async function processEmailTurn(
   // Turno completou (com ou sem entrega — o sendReply já re-tenta/loga).
   // Se o agente tivesse lançado antes daqui, o pendente ficaria para replay.
   void clearPendingEmails(chatId).catch(() => {});
+}
+
+/**
+ * v28 (ADR-022 §6): o sistema de reservas da casa exige cartão — o cliente da reserva recebe, por e-mail e no idioma
+ * dele, o aviso com o link do sistema da casa e o prazo literal. Devolve por que não saiu, quando não sai.
+ */
+async function avisarClienteCartaoExigido(aviso: { sistema: string; casa: string | null; cliente: string | null; dataMesa: string | null; prazo: string | null }, texto: string): Promise<{ enviado: boolean; motivo?: string }> {
+  if ((process.env.CARTAO_EXIGIDO ?? "").trim().toLowerCase() === "humano") return { enviado: false, motivo: "CARTAO_EXIGIDO=humano" };
+  if (!config.email.enabled) return { enviado: false, motivo: "canal de e-mail desligado" };
+  try {
+    const r = await reservaPorCasaDataCliente({ casa: aviso.casa, cliente: aviso.cliente, dataMesa: aviso.dataMesa });
+    const to = String(r?.customer_email ?? "").trim().toLowerCase();
+    if (!r || !to.includes("@")) return { enviado: false, motivo: "reserva ou e-mail do cliente não encontrados" };
+    const link = (texto.match(/https?:\/\/[^\s<>"')\]]+/g) ?? []).find((u) => new RegExp(aviso.sistema.replace(/[^a-z0-9]/gi, ""), "i").test(u.replace(/[^a-z0-9]/gi, ""))) ?? (texto.match(/https?:\/\/[^\s<>"')\]]+/g) ?? [])[0] ?? null;
+    const idioma = languageForPhone(String(r.customer_phone ?? ""), "en");
+    const carta = cartaCartaoExigidoAoCliente(idioma, { nome: String(r.customer_name ?? "").trim().split(/\s+/)[0] || "", restaurante: r.restaurant_name ?? aviso.casa ?? "", data: r.booking_date, hora: (r.reservation_time ?? "").slice(0, 5), sistema: aviso.sistema, link, prazo: aviso.prazo });
+    const porta = outboundGate(carta.corpo, undefined, { prazoPermitido: true });
+    if (!porta.ok) { await registrarSaida({ origem: "atendimento", desfecho: "retida_portao", evento: "cartao_exigido:email", reservationCode: r.reservation_code, motivo: porta.motivo, locale: idioma }).catch(() => {}); return { enviado: false, motivo: `retida pela porta: ${porta.motivo}` }; }
+    const ok = await enviarEmailProativo({ to, subject: carta.assunto, threadId: null, messageIdHeader: null, references: null, gmailMessageId: null, mailbox: config.email.address }, carta.corpo, idioma);
+    await registrarSaida({ origem: "atendimento", desfecho: ok ? "enviado" : "falha_envio", evento: "cartao_exigido:email", reservationCode: r.reservation_code, motivo: `${aviso.sistema}${aviso.prazo ? ` até ${aviso.prazo}` : ""}${link ? " com link" : " sem link"}`, locale: idioma, template: "email" }).catch(() => {});
+    return ok ? { enviado: true } : { enviado: false, motivo: "envio falhou" };
+  } catch (err) {
+    return { enviado: false, motivo: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 // ─── Envio (mesma thread, headers de threading corretos) ────────────────────

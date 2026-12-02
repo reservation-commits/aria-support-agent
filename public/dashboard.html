@@ -1117,7 +1117,11 @@ $('#gsearch-close').addEventListener('click', () => { $('#gsearch-card').style.d
 
 /* ── Escalações ── */
 // SLA por tag (minutos): vencido = "estourado" em vermelho.
-const SLA_MIN = { URGENTE:15, PENDENTE_12H:120, MODIFICACAO:120, PEDIDO_ESPECIAL:240, ACESSIBILIDADE:240, PARCEIRO_B2B:1440 };
+const SLA_MIN = { JURIDICO:240, PAGAMENTO:120, URGENTE:15, PENDENTE_12H:120, MODIFICACAO:120, PEDIDO_ESPECIAL:240, ACESSIBILIDADE:240, PARCEIRO_B2B:1440 };
+// v28 (ADR-022): a fila humana é só JURIDICO (e PAGAMENTO, quando a Aria não conseguiu avisar o cliente).
+// REMOCAO/CORRECAO_LISTAGEM são casos do MAESTRO (a retenção lê e fecha). O resto nasce encerrado: telemetria.
+const TAGS_HUMANAS = ['JURIDICO', 'PAGAMENTO'];
+const TAGS_AGENTE = ['REMOCAO_LISTAGEM', 'CORRECAO_LISTAGEM'];
 function fmtDur(ms){
   const mTot = Math.max(1, Math.round(Math.abs(ms) / 60000));
   if (mTot < 60) return mTot + 'min';
@@ -1133,13 +1137,31 @@ function slaHtml(r){
     : `<div style="font-size:11px;color:#e46666;font-weight:600;margin-top:3px">estourado há ${fmtDur(left)}</div>`;
 }
 LOAD.escalacoes = async function(){
-  const rows = await api('/escalations?limit=100');
-  const open = (rows || []).filter(r => r.status === 'open').length;
-  $('#bdg-esc').textContent = open || '';
+  const rows = await api('/escalations?limit=200');
+  const abertas = (rows || []).filter(r => r.status === 'open');
+  const humanas = abertas.filter(r => TAGS_HUMANAS.includes(r.tag));
+  const agentes = abertas.filter(r => TAGS_AGENTE.includes(r.tag));
+  const outras = abertas.filter(r => !TAGS_HUMANAS.includes(r.tag) && !TAGS_AGENTE.includes(r.tag));
+  const encerradas = (rows || []).filter(r => r.status !== 'open').slice(0, 40);
+  $('#bdg-esc').textContent = humanas.length || '';
   const el = $('#esc-table');
-  if (!rows || !rows.length) { el.innerHTML = '<div class="empty"><span class="big">✓</span>Nenhuma escalação — a Aria está segurando a operação sozinha.</div>'; return; }
-  el.innerHTML = `<table><thead><tr><th>Tag</th><th>Resumo</th><th>Contato</th><th>Reserva</th><th>Status</th><th>Quando</th><th>Ações</th></tr></thead><tbody>
-    ${rows.map(r => {
+  const grupo = (titulo, lista, nota) => `<div class="cardhead" style="margin-top:14px"><h3>${titulo} <span class="hint">${lista.length}</span></h3>${nota ? `<span class="hint">${nota}</span>` : ''}</div>` + (lista.length ? tabela(lista) : '<div class="empty" style="padding:10px"><span class="big">✓</span>nada aqui</div>');
+  el.innerHTML =
+    (abertas.length ? `<div style="display:flex;justify-content:flex-end;margin-bottom:6px"><button class="btn" id="esc-encerrar-todas" style="padding:4px 10px;font-size:11px">Encerrar todas as abertas (ADR-022)</button></div>` : '') +
+    grupo('Para uma pessoa (jurídico, pagamento)', humanas, 'ADR-022: só isto exige gente') +
+    grupo('Casos em execução pelos agentes', agentes, 'remoção e correção de listagem: o MAESTRO executa e fecha') +
+    (outras.length ? grupo('Abertas fora da regra (anteriores ao ADR-022)', outras, 'encerre em lote: ninguém precisa ler') : '') +
+    grupo('Encerradas (últimas 40)', encerradas, 'telemetria e casos resolvidos; reabra só se o contato voltar');
+  $$('[data-eact]', el).forEach(b => b.addEventListener('click', () => escAction(b.dataset.eid, b.dataset.eact)));
+  const bt = $('#esc-encerrar-todas');
+  if (bt) bt.addEventListener('click', async () => {
+    if (!confirm(`Encerrar ${abertas.filter(r => !TAGS_AGENTE.includes(r.tag)).length} escalação(ões) aberta(s) com nota (ADR-022)? Os casos do MAESTRO ficam.`)) return;
+    const r = await apiPost('/escalations/encerrar-todas', {});
+    if (r && r.ok) toast('Fila encerrada', `${r.encerradas} escalação(ões) encerrada(s) com nota.`, 'good'); else toast('Falha', (r && r.error) || 'Não foi possível encerrar.', 'crit');
+    LOAD.escalacoes();
+  });
+  function tabela(lista){ return `<table><thead><tr><th>Tag</th><th>Resumo</th><th>Contato</th><th>Reserva</th><th>Status</th><th>Quando</th><th>Ações</th></tr></thead><tbody>
+    ${lista.map(r => {
       const isOpen = r.status === 'open';
       return `<tr>
       <td>${tagChip(r.tag)}${slaHtml(r)}</td>
@@ -1156,8 +1178,7 @@ LOAD.escalacoes = async function(){
            <button class="btn" data-eact="resolve" data-eid="${esc(String(r.id))}" style="padding:3px 9px;font-size:11px">Resolver</button>`
         : `<button class="btn" data-eact="reopen" data-eid="${esc(String(r.id))}" style="padding:3px 9px;font-size:11px">Reabrir</button>`}</td></tr>`;
     }).join('')}
-  </tbody></table>`;
-  $$('[data-eact]', el).forEach(b => b.addEventListener('click', () => escAction(b.dataset.eid, b.dataset.eact)));
+  </tbody></table>`; }
 };
 async function escAction(id, action){
   const body = { action };

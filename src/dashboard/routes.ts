@@ -10,6 +10,7 @@ import {
   addCannedResponse,
   deleteCannedResponse,
   getEscalation,
+  encerrarEscalacoesAbertas,
   updateEscalation,
   searchMessages,
   getCatalogQuality,
@@ -367,6 +368,21 @@ export function createDashboardRouter(): express.Router {
         return;
       }
       res.json({ ok: await deleteCannedResponse(Number(req.params.id)) });
+    } catch (err) {
+      res.status(500).json({ error: errorMessage(err) });
+    }
+  });
+
+  // ─── v28 (ADR-022 §7): encerrar em lote tudo o que está aberto (menos os casos de agente) ───
+  router.post("/api/escalations/encerrar-todas", auth, async (req, res) => {
+    const op = operatorFrom(req);
+    if (!op.admin) {
+      res.status(403).json({ error: "só admin encerra a fila em lote" });
+      return;
+    }
+    try {
+      const n = await encerrarEscalacoesAbertas(op.user);
+      res.json({ ok: true, encerradas: n });
     } catch (err) {
       res.status(500).json({ error: errorMessage(err) });
     }
