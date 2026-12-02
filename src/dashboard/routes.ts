@@ -11,6 +11,7 @@ import {
   deleteCannedResponse,
   getEscalation,
   encerrarEscalacoesAbertas,
+  expirarSugestoesAntigas,
   updateEscalation,
   searchMessages,
   getCatalogQuality,
@@ -190,11 +191,13 @@ export function createDashboardRouter(): express.Router {
   router.get("/api/suggestions", auth, async (req, res) => {
     try {
       const status = (req.query.status as string) || undefined;
+      // v28.1: antes de listar, o que está aberto há mais de 21 dias expira (ADR-021). Barato e idempotente.
+      const expiradas = await expirarSugestoesAntigas(21).catch(() => 0);
       const [suggestions, pending] = await Promise.all([
         listSuggestions(status),
         countPendingSuggestions(),
       ]);
-      res.json({ suggestions, pending_count: pending });
+      res.json({ suggestions, pending_count: pending, expiradas_agora: expiradas });
     } catch (err) { res.status(500).json({ error: errorMessage(err) }); }
   });
 

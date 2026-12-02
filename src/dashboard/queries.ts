@@ -442,9 +442,13 @@ export async function getTestHistory(limit = 30) {
 
 // ─── Sugestões ────────────────────────────────────────────────────────────────
 
+/**
+ * v28.1 (2/12/2026, pedido do Márlon): o painel mostra SÓ as sugestões abertas (pending). `all` traz também as aprovadas,
+ * expiradas e dispensadas, para consulta. Aprovada é sugestão tratada: sai da frente.
+ */
 export async function listSuggestions(status?: string) {
-  const where = status ? `WHERE status = $1` : `WHERE status != 'dismissed'`;
-  const values = status ? [status] : [];
+  const where = !status ? `WHERE status = 'pending'` : status === "all" ? `` : `WHERE status = $1`;
+  const values = !status || status === "all" ? [] : [status];
   const { rows } = await pool.query(
     `SELECT id, created_at, category, priority, title, description, status, updated_at
        FROM public.aria_suggestions
@@ -455,6 +459,22 @@ export async function listSuggestions(status?: string) {
     values,
   );
   return rows;
+}
+
+/**
+ * v28.1: sugestão aberta há mais de `dias` dias sem decisão expira sozinha (mesma régua do Zelador de Ações da Central,
+ * ADR-021: ação do analista sem atualização há 21 dias é descartada). Se o problema persistir, o motor semanal reabre com
+ * dados novos. Idempotente; nunca apaga.
+ */
+export async function expirarSugestoesAntigas(dias = 21): Promise<number> {
+  const { rows } = await pool.query(
+    `UPDATE public.aria_suggestions
+        SET status = 'expired', updated_at = NOW()
+      WHERE status = 'pending' AND created_at < NOW() - ($1 || ' days')::interval
+      RETURNING id`,
+    [String(dias)],
+  );
+  return rows.length;
 }
 
 export async function updateSuggestionStatus(

@@ -461,7 +461,8 @@
       <section data-view="sugestoes">
         <div class="filterrow">
           <button class="btn" id="btn-analyze">Gerar análise agora</button>
-          <span class="hint" style="color:var(--muted);font-size:11.5px">o motor analisa métricas reais e propõe otimizações (semanal automático)</span>
+          <button class="btn" id="btn-sug-todas" data-modo="abertas" style="padding:4px 10px;font-size:11px">Mostrar também as tratadas</button>
+          <span class="hint" style="color:var(--muted);font-size:11.5px">só as sugestões abertas aparecem; aprovada ou dispensada sai da frente, e aberta há mais de 21 dias expira sozinha</span>
         </div>
         <div id="sug-list" class="grid" style="grid-template-columns:repeat(auto-fill,minmax(320px,1fr))"></div>
       </section>
@@ -1414,12 +1415,13 @@ LOAD.catalogo = async function(){
 
 /* ── Sugestões ── */
 LOAD.sugestoes = async function(){
-  const data = await api('/suggestions');
+  const todas = $('#btn-sug-todas').dataset.modo === 'todas';
+  const data = await api(todas ? '/suggestions?status=all' : '/suggestions');
   if (!data) return;
   $('#bdg-sug').textContent = data.pending_count || '';
   const el = $('#sug-list');
   const rows = data.suggestions || [];
-  if (!rows.length) { el.innerHTML = '<div class="card empty" style="grid-column:1/-1"><span class="big">◈</span>Nenhuma sugestão pendente. O motor roda semanalmente.</div>'; return; }
+  if (!rows.length) { el.innerHTML = '<div class="card empty" style="grid-column:1/-1"><span class="big">◈</span>Nenhuma sugestão aberta. O motor roda semanalmente; as tratadas ficam em « Mostrar também as tratadas ».</div>'; return; }
   const pri = { high:'crit', medium:'warn', low:'' };
   el.innerHTML = rows.map(s => `
     <div class="card">
@@ -1441,6 +1443,11 @@ LOAD.sugestoes = async function(){
     LOAD.sugestoes();
   }));
 };
+$('#btn-sug-todas').addEventListener('click', () => {
+  const b = $('#btn-sug-todas'); const todas = b.dataset.modo !== 'todas';
+  b.dataset.modo = todas ? 'todas' : 'abertas'; b.textContent = todas ? 'Mostrar só as abertas' : 'Mostrar também as tratadas';
+  LOAD.sugestoes();
+});
 $('#btn-analyze').addEventListener('click', async () => {
   const b = $('#btn-analyze'); b.disabled = true; b.textContent = 'Analisando…';
   const r = await apiPost('/analysis/run');
